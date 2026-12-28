@@ -1,7 +1,7 @@
-import { buildAuthCookie, buildClearAuthCookie, checkAuth, simpleAuthResponse, validateCredentials, generateToken } from '../middleware/auth.js';
+import { buildAuthCookie, buildClearAuthCookie, buildUaCookie, buildClearUaCookie, checkAuth, simpleAuthResponse, validateCredentials, generateToken, hasAppPasswordAccess } from '../middleware/auth.js';
 import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, clearServersListCache } from '../utils/cache.js';
-import { clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
+import { clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
 import { mergeMetricsIntoServer } from '../utils/metrics.js';
 import { normalizePctOrNull } from '../utils/traffic.js';
 import { verifyTurnstileToken, hashPassword } from '../utils/common.js';
@@ -14,10 +14,13 @@ import { isValidTrafficCorrection, normalizeConnectionMode, normalizePingMode, n
 import { scheduleAgentConfigChanged, scheduleAgentReportModeChanged } from '../utils/agentConfigNotify.js';
 import { detectBillingCycle, detectCurrencySymbol, normalizeBillingCycle, normalizeCurrency, normalizePrice, renewExpireDateIfNeeded } from '../utils/serverBilling.js';
 import { THEME_PREVIEW_AUTH_TTL_SECONDS } from '../utils/config.js';
+import { handlePasskeyAction } from './passkey.js';
 
 const PING_NODE_FIELDS = ['custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4'];
 const THEME_PREVIEW_AUTH_COOKIE = 'cfsm_theme_preview_auth';
 const DURABLE_OBJECTS_WEBSOCKET_MESSAGE_BILLING_RATIO = 20;
+// 合并成 db.batch 的语句分片大小，避免单次调用过大并控制子请求数。
+const DB_BATCH_STATEMENT_LIMIT = 20;
 
 // 导入服务器：分区号在同一条 INSERT 内分配，优先沿用文件里的 history_partition_id（若空闲），
 // 否则取最小空闲值。与新增共用同一套表达式，避免与并发新增撞号。
@@ -247,23 +250,44 @@ async function validateThemeUrlAvailable(themeUrl) {
   }
 }
 
-async function deleteServer(db, id) {
-  try {
-    const stmt1 = db.prepare(`PRAGMA foreign_key_list(metrics_history)`);
-    const result1 = await stmt1.all();
-    if (result1.results.length > 0) {
-      await db.prepare('DELETE FROM metrics_history WHERE server_id = ?').bind(id).run();
-    }
+async function getHistoryForeignKeyFlags(db) {
+  const metricsResult = await db.prepare(`PRAGMA foreign_key_list(metrics_history)`).all();
+  const oldMetricsResult = await db.prepare(`PRAGMA foreign_key_list(metrics_history_old)`).all();
+  return {
+    metricsHistory: Array.isArray(metricsResult?.results) && metricsResult.results.length > 0,
+    metricsHistoryOld: Array.isArray(oldMetricsResult?.results) && oldMetricsResult.results.length > 0
+  };
+}
 
-    const stmt2 = db.prepare(`PRAGMA foreign_key_list(metrics_history_old)`);
-    const result2 = await stmt2.all();
-    if (result2.results.length > 0) {
-      await db.prepare('DELETE FROM metrics_history_old WHERE server_id = ?').bind(id).run();
-    }
+function buildDeleteServerStatements(db, id, flags) {
+  const statements = [];
+  if (flags.metricsHistory) {
+    statements.push(db.prepare('DELETE FROM metrics_history WHERE server_id = ?').bind(id));
+  }
+  if (flags.metricsHistoryOld) {
+    statements.push(db.prepare('DELETE FROM metrics_history_old WHERE server_id = ?').bind(id));
+  }
+  statements.push(db.prepare('DELETE FROM servers WHERE id = ?').bind(id));
+  return statements;
+}
 
-    await db.prepare('DELETE FROM servers WHERE id = ?').bind(id).run();
-  } catch (err) {
-    throw err;
+async function deleteServer(db, id, flags = null) {
+  const resolvedFlags = flags || await getHistoryForeignKeyFlags(db);
+  const statements = buildDeleteServerStatements(db, id, resolvedFlags);
+  for (const statement of statements) {
+    await statement.run();
+  }
+}
+
+async function batchDeleteServers(db, ids) {
+  // 外键检查与服务器数量无关，提到循环外只查一次。
+  const flags = await getHistoryForeignKeyFlags(db);
+  const statements = [];
+  for (const id of ids) {
+    statements.push(...buildDeleteServerStatements(db, id, flags));
+  }
+  for (let offset = 0; offset < statements.length; offset += DB_BATCH_STATEMENT_LIMIT) {
+    await db.batch(statements.slice(offset, offset + DB_BATCH_STATEMENT_LIMIT));
   }
 }
 
@@ -491,7 +515,11 @@ async function handleLoginAction({ request, env, sys, data }) {
   const turnstileLoginEnabled = sys && (sys.turnstile_login_enabled === 'true' || sys.turnstile_login_enabled === true);
   const turnstileSecretKey = sys && sys.turnstile_secret_key || '';
 
-  if (turnstileEnabled || turnstileLoginEnabled) {
+  // 携带正确 App 访问口令的第三方客户端（iOS 小组件、脚本等）可跳过人机验证，
+  // 但仍需通过下方的用户名/口令校验，App 口令只放宽 Turnstile，不替代登录凭据。
+  const appPasswordBypassesTurnstile = hasAppPasswordAccess(request, sys);
+
+  if ((turnstileEnabled || turnstileLoginEnabled) && !appPasswordBypassesTurnstile) {
     const turnstileToken = request.headers.get('X-Turnstile-Token');
     const isTurnstileVerified = await verifyTurnstileToken(turnstileToken, turnstileSecretKey);
 
@@ -520,13 +548,14 @@ async function handleLoginAction({ request, env, sys, data }) {
 
   try {
     const token = await generateToken(env, sys);
-    return createSuccessResponse({
+    return createSuccessResponseWithCookies({
       success: true,
       token: token,
       message: 'loginSuccessful'
-    }, {
-      'Set-Cookie': buildAuthCookie(request, token)
-    });
+    }, [
+      buildAuthCookie(request, token),
+      buildUaCookie(request, sys?.ua)
+    ]);
   } catch (e) {
     return createErrorResponse(e);
   }
@@ -537,6 +566,7 @@ function handleLogoutAction({ request }) {
     success: true
   }, [
     buildClearAuthCookie(request),
+    buildClearUaCookie(request),
     buildClearThemePreviewAuthCookie(request)
   ]);
 }
@@ -551,6 +581,8 @@ function handleClearThemePreviewAuthAction({ request }) {
 
 const PUBLIC_ADMIN_ACTION_HANDLERS = {
   login: handleLoginAction,
+  passkey_login_options: handlePasskeyAction,
+  passkey_login_verify: handlePasskeyAction,
   logout: handleLogoutAction,
   clear_theme_preview_auth: handleClearThemePreviewAuthAction
 };
@@ -759,6 +791,10 @@ async function handleSendTestNotificationAction({ data }) {
 }
 
 const AUTHENTICATED_ADMIN_ACTION_HANDLERS = {
+  passkey_list: handlePasskeyAction,
+  passkey_register_options: handlePasskeyAction,
+  passkey_register_verify: handlePasskeyAction,
+  passkey_delete: handlePasskeyAction,
   get_settings: handleGetSettingsAction,
   start_theme_preview: handleStartThemePreviewAction,
   save_theme_options: handleSaveThemeOptionsAction,
@@ -934,6 +970,16 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         normalizedUserAgent = uaResult.value;
       }
 
+      // App 口令同理：长度或字符不合法时直接拒绝，避免落库后被 normalize 静默清空。
+      let normalizedAppPassword = '';
+      if (settings.app_password !== undefined) {
+        const appPasswordResult = validateAppPassword(settings.app_password);
+        if (!appPasswordResult.valid) {
+          return createBadRequestResponse('invalidAppPassword');
+        }
+        normalizedAppPassword = appPasswordResult.value;
+      }
+
       if (settings.appearance_options !== undefined && (
         settings.appearance_options === null ||
         typeof settings.appearance_options !== 'object' ||
@@ -1024,6 +1070,8 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
             siteOptions[field] = normalizedThemeUrl;
           } else if (field === 'ua') {
             siteOptions[field] = normalizedUserAgent;
+          } else if (field === 'app_password') {
+            siteOptions[field] = normalizedAppPassword;
           } else {
             siteOptions[field] = settings[field];
           }
@@ -1246,9 +1294,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         }
       }
       
-      for (const id of ids) {
-        await deleteServer(env.DB, id);
-      }
+      await batchDeleteServers(env.DB, ids);
       
       clearServersListCache();
       
@@ -1303,6 +1349,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
       let imported = 0;
       let skipped = 0;
       const skippedIds = [];
+      const pendingImports = [];
 
       for (const server of hasServers ? importData : []) {
         // 手改过的备份里可能出现 null / 字符串，先挡掉，避免 server.id 直接抛到外层变成 500
@@ -1334,8 +1381,9 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
           continue;
         }
 
-        try {
-          const result = await env.DB.prepare(IMPORT_SERVER_SQL).bind(
+        pendingImports.push({
+          serverId: server.id,
+          bindValues: [
             Number(server.history_partition_id) || 0,
             server.id,
             server.name || '',
@@ -1371,19 +1419,47 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
             server.sort_order ?? 0,
             server.timestamp || Date.now(),
             normalizePctOrNull(server.traffic_alert_percent)
-          ).run();
-          // 分区号被并发占用或 900 个已用满时 SELECT 不返回行，按跳过处理。
-          // 只在明确的 0 行写入时跳过，缺少 meta 不能当成失败。
-          if (result?.meta?.changes === 0) {
-            skipped++;
-            skippedIds.push(server.id);
-            continue;
+          ]
+        });
+      }
+
+      // 分片写入，避免大批量导入逐台 INSERT 触发 Workers 子请求上限。
+      for (let offset = 0; offset < pendingImports.length; offset += DB_BATCH_STATEMENT_LIMIT) {
+        const chunk = pendingImports.slice(offset, offset + DB_BATCH_STATEMENT_LIMIT);
+        try {
+          const results = await env.DB.batch(
+            chunk.map(item => env.DB.prepare(IMPORT_SERVER_SQL).bind(...item.bindValues))
+          );
+          if (!Array.isArray(results)) {
+            throw new TypeError('db.batch() returned a non-array result');
           }
-          imported++;
-        } catch (e) {
-          console.error('[import_servers] 导入失败:', server.id, e);
-          skipped++;
-          skippedIds.push(server.id);
+          for (let index = 0; index < chunk.length; index++) {
+            // 分区号被并发占用或 900 个已用满时 SELECT 不返回行，按跳过处理。
+            // 只在明确的 0 行写入时跳过，缺少 meta 不能当成失败。
+            if (results[index]?.meta?.changes === 0) {
+              skipped++;
+              skippedIds.push(chunk[index].serverId);
+              continue;
+            }
+            imported++;
+          }
+        } catch (batchError) {
+          console.warn('[import_servers] 批量写入失败，回退逐台导入:', batchError?.message || batchError);
+          for (const item of chunk) {
+            try {
+              const result = await env.DB.prepare(IMPORT_SERVER_SQL).bind(...item.bindValues).run();
+              if (result?.meta?.changes === 0) {
+                skipped++;
+                skippedIds.push(item.serverId);
+                continue;
+              }
+              imported++;
+            } catch (e) {
+              console.error('[import_servers] 导入失败:', item.serverId, e);
+              skipped++;
+              skippedIds.push(item.serverId);
+            }
+          }
         }
       }
 
